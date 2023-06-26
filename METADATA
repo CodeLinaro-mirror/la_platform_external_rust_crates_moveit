@@ -1,0 +1,19 @@
+name: "moveit"
+description: "A library for safe, in-place construction of Rust (and C++!) objects."
+third_party {
+  url {
+    type: HOMEPAGE
+    value: "https://crates.io/crates/moveit"
+  }
+  url {
+    type: ARCHIVE
+    value: "https://static.crates.io/crates/moveit/moveit-0.5.1.crate"
+  }
+  version: "0.5.1"
+  license_type: NOTICE
+  last_upgrade_date {
+    year: 2023
+    month: 6
+    day: 12
+  }
+}
