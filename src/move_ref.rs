@@ -51,7 +51,7 @@ use core::ptr;
 
 #[cfg(doc)]
 use {
-  crate::drop_flag,
+  crate::{drop_flag, moveit},
   alloc::{boxed::Box, rc::Rc, sync::Arc},
   core::mem::{ManuallyDrop, MaybeUninit},
 };
@@ -177,7 +177,108 @@ impl<'a, T> From<MoveRef<'a, T>> for Pin<MoveRef<'a, T>> {
   }
 }
 
+/// A trait for getting a pinned [`MoveRef`] for some pointer type `Self`.
+///
+/// Conceptually, this trait is similar to [`DerefMove`], except that where
+/// [`DerefMove::deref_move`] produces a `MoveRef<T>`, [`AsMove::as_move`] produces a
+/// `Pin<MoveRef<T>>`.
+///
+/// `DerefMove` can be seen as a refinement of `AsMove` where stronger guarantees about the memory
+/// behavior (specifically the Pin-safety) of `Self` are present.
+///
+/// Codifying this notion is the fact that `DerefMove` requires that `Self: DerefMut + AsMove`,
+/// whereas `AsMove` only requires the weaker constraints of `Self: Deref`.
+///
+/// Although `AsMove` is a supertrait of `DerefMove`, but `DerefMove` is *not* a supertrait of
+/// `AsMove`, the two traits are nevertheless intended to have their impls for a given type defined
+/// together *simultanteously*.
+///
+/// It is expected in this situation that the impl for one of the traits will be (trivially) defined
+/// in terms of the other, depending on the API for the pointer type `Self` with respect to
+/// [`DerefMut`].
+///
+/// For example, the `Box<T>: AsMove` impl is defined in terms of the `Box<T>: DerefMove` impl,
+/// because it is always the case that `Box<T>: DerefMut` regardless of whether `T: Unpin`. Hence,
+/// `Box<T>: AsMove` simply performs the `Box<T>: DerefMove` operation then subsequently
+/// (and trivially) pins the resulting `MoveRef<T>` with [`MoveRef::into_pin`].
+///
+/// On the other hand, the `cxx::UniquePtr<T>: DerefMove` impl is defined in terms of the
+/// `UniquePtr<T>: AsMove` impl, because a `cxx::UniquePtr<T>: DerefMut` only if `T: Unpin`. Given
+/// that `cxx::UniquePtr<T>` behaves like `Pin<Box<T>>` with respect to `DerefMut`, it is always
+/// possible to safely produce a `Pin<MoveRef<T>>`, but *not* always possible to safely produce a
+/// `MoveRef<T>`. Hence, when `T: Unpin`, only then `cxx::UniquePtr<T>: DerefMove` is defined,
+/// which simply performs the `cxx::UniquePtr<T>: AsMove` operation then subsequently
+/// (and trivially) unpins the resulting `Pin<MoveRef<T>>` with [`Pin::into_inner`].
+pub trait AsMove: Deref + Sized {
+  /// The "pure storage" form of `Self`, which owns the storage but not the
+  /// pointee.
+  type Storage: Sized;
+
+  /// Gets a pinned `MoveRef` out of `Self`.
+  ///
+  /// This function is best paired with [`moveit!()`]:
+  /// ```
+  /// # use core::pin::Pin;
+  /// # use moveit::{moveit, slot::DroppingSlot, move_ref::AsMove};
+  /// let ptr = Box::pin(5);
+  /// moveit::slot!(#[dropping] storage);
+  /// ptr.as_move(storage);
+  /// ```
+  /// Taking a trip through [`moveit!()`] is unavoidable due to the nature of
+  /// `MoveRef`.
+  ///
+  /// Compare with [`Pin::as_mut()`].
+  fn as_move<'frame>(
+    self,
+    storage: DroppingSlot<'frame, Self::Storage>,
+  ) -> Pin<MoveRef<'frame, Self::Target>>
+  where
+    Self: 'frame;
+}
+
+impl<'f, T: ?Sized> AsMove for MoveRef<'f, T> {
+  type Storage = ();
+
+  #[inline]
+  fn as_move<'frame>(
+    self,
+    storage: DroppingSlot<'frame, Self::Storage>,
+  ) -> Pin<MoveRef<'frame, Self::Target>>
+  where
+    Self: 'frame,
+  {
+    MoveRef::into_pin(DerefMove::deref_move(self, storage))
+  }
+}
+
+impl<P: DerefMove> AsMove for Pin<P> {
+  type Storage = P::Storage;
+
+  #[inline]
+  fn as_move<'frame>(
+    self,
+    storage: DroppingSlot<'frame, Self::Storage>,
+  ) -> Pin<MoveRef<'frame, Self::Target>>
+  where
+    Self: 'frame,
+  {
+    unsafe {
+      // SAFETY:
+      //
+      // It is safe to unwrap the `Pin` because `deref_move()` must not move out of the actual
+      // storage, merely shuffle pointers around, and immediately after the call to `deref_move()`
+      // we repin with `MoveRef::into_pin`, so the `Pin` API invariants are not violated later.
+      MoveRef::into_pin(P::deref_move(Pin::into_inner_unchecked(self), storage))
+    }
+  }
+}
+
 /// Moving dereference operations.
+///
+/// *Note: This trait is intended to be defined in conjunction with [`AsMove`],
+/// and there is a subtle interdependency between the two traits. We recommend
+/// also reading it's documentation for a better understanding of how these
+/// traits fit together.*
 ///
 /// This trait is the `&move` analogue of [`Deref`], for taking a pointer that
 /// is the *sole owner* its pointee and converting it to a [`MoveRef`]. In
@@ -208,7 +309,7 @@ impl<'a, T> From<MoveRef<'a, T>> for Pin<MoveRef<'a, T>> {
 ///
 /// The first part of this consists of converting the pointer into the
 /// "partially deinitialized" form, represented by the type
-/// [`DerefMove::Storage`]: it is the pointer as "pure storage".
+/// [`AsMove::Storage`]: it is the pointer as "pure storage".
 ///
 /// This pointer should be placed into the [`DroppingSlot`] passed into
 /// `deref_move`, so that it has a fixed lifetime for the duration of the frame
@@ -226,7 +327,7 @@ impl<'a, T> From<MoveRef<'a, T>> for Pin<MoveRef<'a, T>> {
 /// ## Worked Example: [`Box<T>`]
 ///
 /// To inhibit the inner destructor of [`Box<T>`], we can use `Box<MaybeUninit<T>>`
-/// as [`DerefMove::Storage`]. [`MaybeUninit`] is preferred over [`ManuallyDrop`],
+/// as [`AsMove::Storage`]. [`MaybeUninit`] is preferred over [`ManuallyDrop`],
 /// since it helps avoid otherwise scary aliasing problems with `Box<&mut T>`.
 ///
 /// The first step is to "cast" `Box<T>` into `Box<MaybeUninit<T>>` via
@@ -252,7 +353,7 @@ impl<'a, T> From<MoveRef<'a, T>> for Pin<MoveRef<'a, T>> {
 ///
 /// We don't need to inhibit any destructors: we just need to convert a
 /// `MoveRef<MoveRef<T>>` into a `MoveRef<T>`, which we can do by using
-/// [`MoveRef::into_inner()`]. [`DerefMove::Storage`] can be whatever, so we
+/// [`MoveRef::into_inner()`]. [`AsMove::Storage`] can be whatever, so we
 /// simply choose [`()`] for this; the choice is arbitrary.
 ///
 /// # Safety
@@ -284,13 +385,9 @@ impl<'a, T> From<MoveRef<'a, T>> for Pin<MoveRef<'a, T>> {
 ///
 /// `deref_move()` must also be `Pin`-safe; even though it does not accept a
 /// pinned reference, it must take care to not move its contents at any time.
-/// In particular, the implementation of [`PinExt::as_move()`] must be safe by
+/// In particular, the implementation of [`AsMove::as_move()`] must be safe by
 /// definition.
-pub unsafe trait DerefMove: Deref + Sized {
-  /// The "pure storage" form of `Self`, which owns the storage but not the
-  /// pointee.
-  type Storage: Sized;
-
+pub unsafe trait DerefMove: DerefMut + AsMove {
   /// Moves out of `self`, producing a [`MoveRef`] that owns its contents.
   ///
   /// `storage` is a location *somewhere* responsible for rooting the lifetime
@@ -307,13 +404,11 @@ pub unsafe trait DerefMove: Deref + Sized {
 }
 
 unsafe impl<'a, T: ?Sized> DerefMove for MoveRef<'a, T> {
-  type Storage = ();
-
   #[inline]
   fn deref_move<'frame>(
     self,
-    _storage: DroppingSlot<'frame, ()>,
-  ) -> MoveRef<'frame, T>
+    _storage: DroppingSlot<'frame, Self::Storage>,
+  ) -> MoveRef<'frame, Self::Target>
   where
     Self: 'frame,
   {
@@ -321,15 +416,24 @@ unsafe impl<'a, T: ?Sized> DerefMove for MoveRef<'a, T> {
   }
 }
 
-unsafe impl<'a, T> DerefMove for Pin<&'a T>
+/// Note that `DerefMove` cannot be used to move out of a `Pin<P>` when `P::Target: !Unpin`.
+/// ```compile_fail
+/// # use crate::{moveit::{Emplace, MoveRef, moveit}};
+/// # use core::{marker::PhantomPinned, pin::Pin};
+/// // Fails to compile because `Box<PhantomPinned>: Deref<Target = PhantomPinned>` and `PhantomPinned: !Unpin`.
+/// let ptr: Pin<Box<PhantomPinned>> = Box::emplace(moveit::new::default::<PhantomPinned>());
+/// moveit!(let mref = &move *ptr);
+///
+/// // Fails to compile because `MoveRef<PhantomPinned>: Deref<Target = PhantomPinned>` and `PhantomPinned: !Unpin`.
+/// moveit! {
+///   let mref0: Pin<MoveRef<PhantomPinned>> = moveit::new::default::<PhantomPinned>();
+///   let mref1 = &move *mref0;
+/// }
+unsafe impl<P> DerefMove for Pin<P>
 where
-  Pin<&'a T>: DerefMove + DerefMut,
-  Pin<&'a T>: Deref<Target = T>,
-  T: Unpin,
+  P: DerefMove, // needed for `AsMove: Pin<P>` for the call to `Self::as_move`
+  P::Target: Unpin, // needed for the call to `Pin::into_inner`
 {
-  // SAFETY: We do not need to pin the storage, because `P::Target: Unpin`.
-  type Storage = Self;
-
   #[inline]
   fn deref_move<'frame>(
     self,
@@ -338,87 +442,7 @@ where
   where
     Self: 'frame,
   {
-    Pin::into_inner(MoveRef::into_pin(DerefMove::deref_move(self, storage)))
-  }
-}
-
-unsafe impl<'a, T> DerefMove for Pin<&'a mut T>
-where
-  Pin<&'a mut T>: DerefMove + DerefMut,
-  Pin<&'a mut T>: Deref<Target = T>,
-  T: Unpin,
-{
-  // SAFETY: We do not need to pin the storage, because `P::Target: Unpin`.
-  type Storage = Self;
-
-  #[inline]
-  fn deref_move<'frame>(
-    self,
-    storage: DroppingSlot<'frame, Self::Storage>,
-  ) -> MoveRef<'frame, Self::Target>
-  where
-    Self: 'frame,
-  {
-    Pin::into_inner(MoveRef::into_pin(DerefMove::deref_move(self, storage)))
-  }
-}
-
-unsafe impl<'a, T> DerefMove for Pin<MoveRef<'a, T>> {
-  type Storage = <MoveRef<'a, T> as DerefMove>::Storage;
-
-  fn deref_move<'frame>(
-    self,
-    storage: DroppingSlot<'frame, Self::Storage>,
-  ) -> MoveRef<'frame, Self::Target>
-  where
-    Self: 'frame,
-  {
-    unsafe { Pin::into_inner_unchecked(self).deref_move(storage) }
-  }
-}
-
-/// Extensions for using `DerefMove` types with `PinExt`.
-pub trait PinExt<P: DerefMove> {
-  /// Gets a pinned `MoveRef` out of the pinned pointer.
-  ///
-  /// This function is best paired with [`moveit!()`]:
-  /// ```
-  /// # use core::pin::Pin;
-  /// # use moveit::{moveit, slot::DroppingSlot, move_ref::PinExt as _};
-  /// let ptr = Box::pin(5);
-  /// moveit::slot!(#[dropping] storage);
-  /// Pin::as_move(ptr, storage);
-  /// ```
-  /// Taking a trip through [`moveit!()`] is unavoidable due to the nature of
-  /// `MoveRef`.
-  ///
-  /// Compare with [`Pin::as_mut()`].
-  fn as_move<'frame>(
-    self,
-    storage: DroppingSlot<'frame, P::Storage>,
-  ) -> Pin<MoveRef<'frame, P::Target>>
-  where
-    Self: 'frame;
-}
-
-impl<P: DerefMove> PinExt<P> for Pin<P> {
-  fn as_move<'frame>(
-    self,
-    storage: DroppingSlot<'frame, P::Storage>,
-  ) -> Pin<MoveRef<'frame, P::Target>>
-  where
-    Self: 'frame,
-  {
-    unsafe {
-      // SAFETY:
-      // 1. `Pin<P>` is `repr(transparent)` and can transmute to `P`.
-      // 2. `deref_move()` must not move out of the actual storage, merely
-      //    shuffle pointers around.
-      MoveRef::into_pin(DerefMove::deref_move(
-        Pin::into_inner_unchecked(self),
-        storage,
-      ))
-    }
+    Pin::into_inner(self.as_move(storage))
   }
 }
 
