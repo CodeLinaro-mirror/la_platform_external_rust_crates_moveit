@@ -12,13 +12,20 @@
 [package]
 edition = "2018"
 name = "moveit"
-version = "0.5.1"
+version = "0.6.0"
 authors = ["Miguel Young de la Sota <mcyoung@google.com>"]
 description = "A library for safe, in-place construction of Rust (and C++!) objects."
 readme = "README.crates-io.md"
-keywords = ["ffi", "no_std", "macros", "lifetime", "ownership"]
+keywords = [
+    "ffi",
+    "no_std",
+    "macros",
+    "lifetime",
+    "ownership",
+]
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/google/moveit"
+
 [dependencies.cxx]
 version = "1.0"
 optional = true
