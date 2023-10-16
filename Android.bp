@@ -7,7 +7,7 @@ rust_library_host {
     name: "libmoveit",
     crate_name: "moveit",
     cargo_env_compat: true,
-    cargo_pkg_version: "0.5.1",
+    cargo_pkg_version: "0.6.0",
     srcs: ["src/lib.rs"],
     edition: "2018",
     features: [
@@ -17,6 +17,4 @@ rust_library_host {
     rustlibs: [
         "libcxx",
     ],
-    product_available: true,
-    vendor_available: true,
 }
